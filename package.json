@@ -1,0 +1,49 @@
+{
+  "name": "dsh-gemini-memory",
+  "version": "1.0.0",
+  "private": true,
+  "description": "DSH 原生 Gemini 专属全自动陪伴记忆插件：仅对原生 Gemini 通道生效（严格排除 DeepSeek/Claude/GPT 与 chat 代理），自动检索注入陪伴记忆并在后台静默提炼更新。",
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": {
+      "default": "./lib/index.js"
+    },
+    "./client": {
+      "default": "./lib/client.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "tools",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node tools/smoke-test.mjs",
+    "install:profile": "node tools/install-profile.mjs",
+    "uninstall:profile": "node tools/install-profile.mjs --uninstall"
+  },
+  "license": "MIT",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "gemini",
+    "memory",
+    "companion"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-runtime"
+      ],
+      "platform": "web"
+    }
+  }
+}

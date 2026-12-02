@@ -1,0 +1,43 @@
+# ============================================================================
+# dsh-gemini-memory —— 原生 Gemini 专属全自动陪伴记忆插件（bundle patch）
+# ============================================================================
+#
+# 【功能概述】
+#   1. 严格按模型/Provider 过滤：仅对原生 Gemini 通道生效（例如 gemini、gemini-rc、
+#      gemini-at 等），自动排除 gemini-at-chat 纯聊天代理以及 DeepSeek/Claude/GPT
+#      等其他模型，对非目标模型零注入、零读取、零干扰。
+#   2. 全自动陪伴记忆：
+#      - 回答前：在 system-prompt 注入置顶核心档案，并在 pre-step 按当前话题自动
+#        检索最相关的陪伴记忆（称呼、喜好、情绪近况、约定、共同经历、生活日常）。
+#      - 回答后：后台异步静默提炼本轮对话中值得记住的陪伴信息，自动去重、更新或
+#        按用户意愿遗忘，不阻塞聊天。
+#   3. 内置 DSH Web GUI「Gemini 陪伴记忆」面板（Alt+M 快捷开关）：
+#      - 随时搜索、分类筛选、置顶、编辑、删除、手动新增与 JSON 导出/导入；
+#      - 实时查看自动召回/自动提炼动态，以及路由过滤测试器。
+# ============================================================================
+
+- insert:
+    - id: gemini-memory
+      name: dsh-gemini-memory
+      config:
+        enabled: true
+        autoInject: true
+        autoExtract: true
+        skipSubagents: true
+        excludeChatProxy: true
+        excludeProviders:
+          - gemini-at-chat
+        includeProviders: []
+        modelPatterns:
+          - gemini
+        maxPinnedInSystem: 8
+        maxRecallItems: 6
+        maxRecallChars: 900
+        reinjectEveryTurns: 4
+        minTurnsBetweenExtracts: 1
+        extractorMode: auto
+        extractorProvider: ""
+        extractorModel: ""
+        extractorTimeoutMs: 25000
+        extractorMaxTokens: 1024
+        companionStyle: warm
