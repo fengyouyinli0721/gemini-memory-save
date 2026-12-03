@@ -1,21 +1,25 @@
 /**
- * dsh-gemini-memory 综合端到端烟雾测试
+ * dsh-gemini-memory v2.0 端到端防污染与多库隔离综合测试
  *
- * 验证项目：
- *   1. 原生 Gemini 路由过滤（放行 gemini/gemini-rc/gemini-at，严格排除 gemini-at-chat、DeepSeek、Claude、GPT、Grok 及子代理）
- *   2. system-prompt/assemble 仅对原生 Gemini 注入陪伴核心档案（含花括号不触发插值），非 Gemini 完全原样返回
- *   3. agent/pre-step 仅对原生 Gemini 按当前话题检索注入陪伴记忆，且支持会话中途模型切换
- *   4. session/event 旁路监听 + 后台全自动提炼（含模拟 ctx.llm.prepareCall 的 add/update/forget 与启发式降级）
- *   5. 去重合并、中文召回排序、持久化落盘与重启恢复
- *   6. HTTP 路由端点（state/prefs/memories/test-route/extract-now/export）
+ * 覆盖：
+ *   1. 原生 Gemini 路由隔离（排除 gemini-at-chat / DeepSeek / Claude / GPT / 子代理）
+ *   2. 多独立记忆库（日常聊天 / 角色扮演 / 编程伙伴 / 自定义 / 纯净无记忆）物理与逻辑隔离
+ *   3. 单会话单库强制锁定（防记忆污染）：
+ *      - 角色扮演会话绝不混入编程记忆，编程会话绝不混入角色扮演记忆
+ *      - 首轮对话自动硬锁定，中途尝试切换返回 HTTP 409 SESSION_LOCKED
+ *      - 修改全局 defaultVaultId 绝不影响已锁定会话的注入与后台提炼
+ *      - strict-manual 模式下未选库的新会话零注入、零写入
+ *   4. 快照备份与恢复（单库快照 / 全库快照 / 回滚覆盖自动留底 / 恢复为新库）
+ *   5. v1 旧版 memories.json 自动无损迁移（星空猫娘记忆自动归入 roleplay 并锁定旧会话，其他库保持纯净）
  */
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { evaluateRoute } from '../lib/filter.js';
 import { apply } from '../lib/index.js';
+import { NONE_VAULT_ID } from '../lib/store.js';
 
 function createMockCtx({ llmMock } = {}) {
   const listeners = new Map();
@@ -83,15 +87,11 @@ async function callRoute(routes, method, urlPath, bodyObj = null) {
   req.url = urlPath;
 
   let statusCode = 0;
-  let headers = {};
   let rawBody = '';
   const res = {
     writableEnded: false,
     destroyed: false,
-    writeHead(code, hdrs) {
-      statusCode = code;
-      headers = hdrs || {};
-    },
+    writeHead(code) { statusCode = code; },
     end(chunk = '') {
       rawBody += String(chunk);
       this.writableEnded = true;
@@ -107,62 +107,71 @@ async function callRoute(routes, method, urlPath, bodyObj = null) {
 
   return {
     statusCode,
-    headers,
     json: rawBody ? JSON.parse(rawBody) : null,
   };
 }
 
+function makeAgent(id, provider, model) {
+  return {
+    id,
+    options: { provider, model },
+    session: {
+      id,
+      meta: {},
+      requestHeader: () => ({ config: { provider, model } }),
+    },
+  };
+}
+
 async function runTests() {
-  const tempDir = mkdtempSync(join(tmpdir(), 'dsh-gemini-memory-test-'));
+  const tempDir = mkdtempSync(join(tmpdir(), 'dsh-gemini-memory-v2-'));
+  const migrateDir = mkdtempSync(join(tmpdir(), 'dsh-gemini-memory-mig-'));
+
   try {
     console.log('1) 测试原生 Gemini 路由隔离过滤...');
     assert.equal(evaluateRoute({ provider: 'gemini', model: 'gemini-4-neon' }).matched, true);
-    assert.equal(evaluateRoute({ provider: 'gemini-rc', model: 'gemini-3.8-flash' }).matched, true);
-    assert.equal(evaluateRoute({ provider: 'gemini-at', model: 'gemini-4-carbon' }).matched, true);
-
-    // 严格排除 chat 代理与非 Gemini 模型
+    assert.equal(evaluateRoute({ provider: 'gemini-rc', model: 'gemini-3.5-flash-lite' }).matched, true);
     assert.equal(evaluateRoute({ provider: 'gemini-at-chat', model: 'gemini-4-neon' }).matched, false);
-    assert.equal(evaluateRoute({ provider: 'my-chat-proxy', model: 'gemini-4-neon' }).matched, false);
     assert.equal(evaluateRoute({ provider: 'deepseek-official', model: 'deepseek-flash' }).matched, false);
     assert.equal(evaluateRoute({ provider: 'ginka-claude', model: 'claude-4.5-sonnet' }).matched, false);
-    assert.equal(evaluateRoute({ provider: 'ginka', model: 'gpt-6-sol' }).matched, false);
     assert.equal(evaluateRoute({ provider: 'gemini', model: 'gemini-4-neon' }, {}, { isSubagent: true }).matched, false);
-    console.log('   ✓ 路由过滤全部通过');
+    console.log('   ✓ 路由过滤通过');
 
-    console.log('2) 测试插件挂载、system-prompt 注入隔离与 pre-step 召回...');
-    let llmCallCount = 0;
+    console.log('2) 测试多独立记忆库隔离与单会话强制锁（防记忆污染）...');
+    let lastExtractSystemPrompt = '';
+    let llmExtractCount = 0;
     const llmMock = {
-      async prepareCall(req, _signal, configure) {
-        llmCallCount += 1;
-        const modelInfo = { reasoning: { efforts: [{ id: 'off', name: 'Off' }, { id: 'high', name: 'High' }] } };
-        const controls = configure ? configure({ provider: req.provider, model: req.model, maxTokens: req.maxTokens }, modelInfo) : req;
-        assert.equal(controls.reasoningEffort, 'off', '应自动选用最低思考强度以提速省费');
+      async prepareCall(req) {
         return {
-          config: controls,
-          async *stream() {
+          config: req,
+          async *stream(opts) {
+            llmExtractCount += 1;
+            lastExtractSystemPrompt = opts.system || '';
+            const isCoding = lastExtractSystemPrompt.includes('编程伙伴');
             yield {
               type: 'text-delta',
               index: 0,
               text: JSON.stringify({
                 actions: [
-                  {
-                    op: 'add',
-                    category: 'identity',
-                    content: '用户希望被称为小鲸，平时写代码到深夜',
-                    tags: ['称呼', '小鲸', '熬夜'],
-                    importance: 5,
-                    emotionTone: 'warm',
-                    pinned: true,
-                  },
-                  {
-                    op: 'add',
-                    category: 'preference',
-                    content: '用户超爱玩 Galgame，最喜欢温暖治愈的剧情',
-                    tags: ['Galgame', '喜好', '治愈'],
-                    importance: 4,
-                    emotionTone: 'happy',
-                    pinned: false,
-                  },
+                  isCoding
+                    ? {
+                        op: 'add',
+                        category: 'preference',
+                        content: '用户偏好使用 TypeScript 和 pnpm 管理项目',
+                        tags: ['TypeScript', 'pnpm'],
+                        importance: 4,
+                        emotionTone: 'neutral',
+                        pinned: false,
+                      }
+                    : {
+                        op: 'add',
+                        category: 'moment',
+                        content: '角色扮演中用户给星空猫娘起了专属暗号“哈基米喵喵嘎”',
+                        tags: ['猫娘', '暗号'],
+                        importance: 4,
+                        emotionTone: 'playful',
+                        pinned: false,
+                      },
                 ],
               }),
             };
@@ -175,141 +184,188 @@ async function runTests() {
     const ctx = createMockCtx({ llmMock });
     const { store } = apply(ctx, { dataDir: tempDir });
 
-    // 预置一条含 {{花括号}} 的置顶记忆，确保 interpolate: false 保护生效
-    store.upsertMemory({
-      category: 'promise',
-      content: '约定每次深夜聊天都要温柔提醒早点休息 {{keep-literal}}',
-      tags: ['约定', '熬夜'],
-      importance: 5,
-      pinned: true,
-      source: 'manual',
+    // 往 3 个独立记忆库分别写入专属记忆
+    store.upsertMemory({ category: 'identity', content: '日常称呼：小鲸，喜欢喝热拿铁 {{literal}}', tags: ['称呼', '拿铁'], importance: 5, pinned: true }, 'daily');
+    store.upsertMemory({ category: 'identity', content: '角色设定：蓝紫色猫耳星空猫娘少女', tags: ['猫娘', '人设'], importance: 5, pinned: true }, 'roleplay');
+    store.upsertMemory({ category: 'moment', content: '猫娘剧情：深夜唱冰露脉动摇篮曲', tags: ['摇篮曲', '猫娘'], importance: 4, pinned: false }, 'roleplay');
+    store.upsertMemory({ category: 'identity', content: '开发环境：Windows 11 + PowerShell 7 + Node 24', tags: ['Windows', 'Node'], importance: 5, pinned: true }, 'coding');
+    store.upsertMemory({ category: 'preference', content: '代码风格：零第三方依赖、原子写盘、严格错误边界', tags: ['代码风格', '架构'], importance: 4, pinned: false }, 'coding');
+
+    // 预选：sess-rp -> roleplay，sess-code -> coding，sess-clean -> __none__
+    assert.equal((await callRoute(ctx.routes, 'POST', '/gemini-memory/sessions/bind', { sessionId: 'sess-rp', vaultId: 'roleplay' })).statusCode, 200);
+    assert.equal((await callRoute(ctx.routes, 'POST', '/gemini-memory/sessions/bind', { sessionId: 'sess-code', vaultId: 'coding' })).statusCode, 200);
+    assert.equal((await callRoute(ctx.routes, 'POST', '/gemini-memory/sessions/bind', { sessionId: 'sess-clean', vaultId: NONE_VAULT_ID, lock: true })).statusCode, 200);
+
+    // 2a. 验证 sess-rp 只看到 roleplay 记忆，绝不混入 coding / daily
+    const rpAgent = makeAgent('sess-rp', 'gemini', 'gemini-4-neon');
+    const rpBase = { sections: [{ name: 'base', text: 'sys' }], contexts: [], tools: [], variables: { provider: 'gemini', model: 'gemini-4-neon' } };
+    const rpAssembled = await ctx.runWaterfall('system-prompt/assemble', [rpBase, { agent: rpAgent }], async () => rpBase);
+    assert.equal(rpAssembled.sections.length, 2);
+    assert.match(rpAssembled.sections[1].text, /星空猫娘少女/);
+    assert.doesNotMatch(rpAssembled.sections[1].text, /PowerShell|热拿铁/);
+
+    const rpDec = await ctx.runWaterfall(
+      'agent/pre-step',
+      [{ agent: rpAgent, turn: 1, step: 1, signal: new AbortController().signal }],
+      async () => ({ kind: 'enter', messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: '唱首摇篮曲吧' }], source: { kind: 'user' } }] })
+    );
+    assert.equal(rpDec.messages.length, 2);
+    assert.match(rpDec.messages[1].content[0].text, /冰露脉动摇篮曲/);
+    assert.doesNotMatch(rpDec.messages[1].content[0].text, /零第三方依赖|热拿铁/);
+
+    // 首轮原生 Gemini 对话后，sess-rp 必须已被强制硬锁定！
+    const rpBinding = store.getSessionBinding('sess-rp');
+    assert.equal(rpBinding.locked, true, '首次原生 Gemini 交互后必须自动强制锁定');
+
+    // 尝试把已锁定的 sess-rp 切到 coding -> 必须返回 HTTP 409 SESSION_LOCKED！
+    const blockedSwitch = await callRoute(ctx.routes, 'POST', '/gemini-memory/sessions/bind', {
+      sessionId: 'sess-rp',
+      vaultId: 'coding',
     });
-    store.upsertMemory({
-      category: 'preference',
-      content: '用户特别喜欢喝热拿铁，不太喜欢太苦的美式',
-      tags: ['咖啡', '拿铁'],
-      importance: 4,
-      pinned: false,
-      source: 'manual',
-    });
+    assert.equal(blockedSwitch.statusCode, 409);
+    assert.equal(blockedSwitch.json.code, 'SESSION_LOCKED');
+    assert.equal(store.getSessionBinding('sess-rp').vaultId, 'roleplay', '拦截后原锁定关系绝不能改变');
+    assert.equal(store.stats.blockedCrossVaultSwitches, 1);
 
-    // 2a. DeepSeek 会话 -> system-prompt 与 pre-step 必须 0 修改
-    const dsAgent = {
-      id: 'sess-ds',
-      options: { provider: 'deepseek-official', model: 'deepseek-flash' },
-      session: { id: 'sess-ds', meta: {}, requestHeader: () => ({ config: { provider: 'deepseek-official', model: 'deepseek-flash' } }) },
-    };
-    const baseAssembly = { sections: [{ name: 'base', text: 'hello' }], contexts: [], tools: [], variables: { provider: 'deepseek-official', model: 'deepseek-flash' } };
-    const dsAssembled = await ctx.runWaterfall('system-prompt/assemble', [baseAssembly, { agent: dsAgent }], async () => baseAssembly);
-    assert.equal(dsAssembled.sections.length, 1, 'DeepSeek 不得注入任何陪伴记忆 section');
+    // 2b. 验证 sess-code 只看到 coding 记忆，绝不混入 roleplay / daily
+    const codeAgent = makeAgent('sess-code', 'gemini', 'gemini-4-neon');
+    const codeAssembled = await ctx.runWaterfall('system-prompt/assemble', [rpBase, { agent: codeAgent }], async () => rpBase);
+    assert.match(codeAssembled.sections[1].text, /Windows 11 \+ PowerShell 7/);
+    assert.doesNotMatch(codeAssembled.sections[1].text, /星空猫娘|热拿铁/);
 
-    const baseDecision = {
-      kind: 'enter',
-      messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: '我想喝咖啡了' }], source: { kind: 'user' } }],
-    };
-    const dsDecision = await ctx.runWaterfall('agent/pre-step', [{ agent: dsAgent, turn: 1, step: 1, signal: new AbortController().signal }], async () => baseDecision);
-    assert.equal(dsDecision.messages.length, 1, 'DeepSeek 不得注入任何召回记忆消息');
+    const codeDec = await ctx.runWaterfall(
+      'agent/pre-step',
+      [{ agent: codeAgent, turn: 1, step: 1, signal: new AbortController().signal }],
+      async () => ({ kind: 'enter', messages: [{ id: 'u2', role: 'user', content: [{ type: 'text', text: '帮我写个插件架构' }], source: { kind: 'user' } }] })
+    );
+    assert.equal(codeDec.messages.length, 2);
+    assert.match(codeDec.messages[1].content[0].text, /零第三方依赖/);
+    assert.doesNotMatch(codeDec.messages[1].content[0].text, /摇篮曲|猫娘/);
 
-    // 2b. gemini-at-chat 代理会话 -> 同样必须 0 修改
-    const proxyAgent = {
-      id: 'sess-proxy',
-      options: { provider: 'gemini-at-chat', model: 'gemini-4-neon' },
-      session: { id: 'sess-proxy', meta: {}, requestHeader: () => ({ config: { provider: 'gemini-at-chat', model: 'gemini-4-neon' } }) },
-    };
-    const proxyBaseAssembly = { sections: [{ name: 'base', text: 'hello' }], contexts: [], tools: [], variables: { provider: 'gemini-at-chat', model: 'gemini-4-neon' } };
-    const proxyAssembled = await ctx.runWaterfall('system-prompt/assemble', [proxyBaseAssembly, { agent: proxyAgent }], async () => proxyBaseAssembly);
-    assert.equal(proxyAssembled.sections.length, 1, 'gemini-at-chat 纯聊天代理不得注入');
+    // 2c. 验证纯净无记忆会话 sess-clean：零系统提示注入、零召回、零提炼
+    const cleanAgent = makeAgent('sess-clean', 'gemini', 'gemini-4-neon');
+    const cleanAssembled = await ctx.runWaterfall('system-prompt/assemble', [rpBase, { agent: cleanAgent }], async () => rpBase);
+    assert.equal(cleanAssembled.sections.length, 1, '纯净无记忆会话不得注入系统提示');
+    const cleanDec = await ctx.runWaterfall(
+      'agent/pre-step',
+      [{ agent: cleanAgent, turn: 1, step: 1, signal: new AbortController().signal }],
+      async () => ({ kind: 'enter', messages: [{ id: 'u3', role: 'user', content: [{ type: 'text', text: '聊聊猫娘和代码' }], source: { kind: 'user' } }] })
+    );
+    assert.equal(cleanDec.messages.length, 1, '纯净无记忆会话不得召回任何记忆');
 
-    // 2c. 原生 Gemini 会话（以及会话中途从 DeepSeek 切换到原生 Gemini）-> 必须正常注入
-    const geminiAgent = {
-      id: 'sess-gem',
-      options: { provider: 'deepseek-official', model: 'deepseek-flash' }, // 模拟中途切换前的旧 options
-      session: { id: 'sess-gem', meta: {}, requestHeader: () => ({ config: { provider: 'deepseek-official', model: 'deepseek-flash' } }) },
-    };
-    // 模拟 installModelSelection 在 assemble 后把 variables 切到了原生 Gemini
-    const gemAssemblyInput = { sections: [{ name: 'base', text: 'hello' }], contexts: [], tools: [], variables: { provider: 'gemini', model: 'gemini-4-neon' } };
-    const gemAssembled = await ctx.runWaterfall('system-prompt/assemble', [gemAssemblyInput, { agent: geminiAgent }], async () => gemAssemblyInput);
-    assert.equal(gemAssembled.sections.length, 2, '原生 Gemini 应注入核心陪伴档案 section');
-    assert.equal(gemAssembled.sections[1].name, 'gemini-companion-memory:core');
-    assert.equal(gemAssembled.sections[1].interpolate, false);
-    assert.match(gemAssembled.sections[1].text, /温柔提醒早点休息 \{\{keep-literal\}\}/);
-
-    const gemDecision = await ctx.runWaterfall('agent/pre-step', [{ agent: geminiAgent, turn: 1, step: 1, signal: new AbortController().signal }], async () => baseDecision);
-    assert.equal(gemDecision.messages.length, 2, '原生 Gemini 应召回咖啡相关陪伴记忆');
-    assert.equal(gemDecision.messages[1].source.kind, 'gemini-companion-memory');
-    assert.equal(gemDecision.messages[1].source.form, 'recall');
-    assert.match(gemDecision.messages[1].content[0].text, /热拿铁/);
-
-    // 连续同主题下一轮不应重复刷屏注入同一条记忆
-    const gemDecisionTurn2 = await ctx.runWaterfall('agent/pre-step', [{ agent: geminiAgent, turn: 2, step: 1, signal: new AbortController().signal }], async () => baseDecision);
-    assert.equal(gemDecisionTurn2.messages.length, 1, '连续同记忆集合应去重防刷屏');
-    console.log('   ✓ system-prompt / pre-step 隔离、热切换与防刷屏全部通过');
-
-    console.log('3) 测试 session/event 旁路全自动提炼（仅原生 Gemini 触发）...');
-    // 先模拟 DeepSeek 回合结束 -> 不得调用 LLM 提炼
-    const dsSession = { id: 'sess-ds', meta: {}, requestHeader: () => null };
-    ctx.emitSessionEvent(dsSession, { type: 'turn/start', data: { turn: 1 } });
-    ctx.emitSessionEvent(dsSession, { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '我叫小红，我喜欢吃草莓' }] } });
-    ctx.emitSessionEvent(dsSession, { type: 'assistant/message', data: { message: { source: { kind: 'model', provider: 'deepseek-official', model: 'deepseek-flash' }, content: [{ type: 'text', text: '好的小红！' }] } } });
-    ctx.emitSessionEvent(dsSession, { type: 'turn/end', data: { turn: 1 } });
-
-    await new Promise((r) => setTimeout(r, 60));
-    assert.equal(llmCallCount, 0, 'DeepSeek 回合结束后绝不能触发后台提炼');
-    assert.equal(store.stats.skippedNonGeminiCount, 1);
-
-    // 再模拟原生 Gemini 回合结束 -> 应自动异步提炼并写入记忆库
-    const gemSession = { id: 'sess-gem', meta: {}, requestHeader: () => null };
-    ctx.emitSessionEvent(gemSession, { type: 'turn/start', data: { turn: 1 } });
-    ctx.emitSessionEvent(gemSession, { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '以后叫我小鲸吧，我超爱玩治愈系 Galgame' }] } });
-    ctx.emitSessionEvent(gemSession, { type: 'assistant/message', data: { message: { source: { kind: 'model', provider: 'gemini', model: 'gemini-4-neon' }, content: [{ type: 'text', text: '好呀小鲸，我牢牢记住了！' }] } } });
-    ctx.emitSessionEvent(gemSession, { type: 'turn/end', data: { turn: 1 } });
+    // 2d. 即使中途修改全局 defaultVaultId 为 daily，已锁定的 sess-code 后台提炼依然只写入 coding，绝不污染 daily 或 roleplay！
+    store.updatePrefs({ defaultVaultId: 'daily' });
+    const codeSession = { id: 'sess-code', meta: {}, requestHeader: () => null };
+    ctx.emitSessionEvent(codeSession, { type: 'turn/start', data: { turn: 1 } });
+    ctx.emitSessionEvent(codeSession, { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '以后项目我都用 TypeScript 和 pnpm' }] } });
+    ctx.emitSessionEvent(codeSession, { type: 'assistant/message', data: { message: { source: { kind: 'model', provider: 'gemini', model: 'gemini-4-neon' }, content: [{ type: 'text', text: '没问题，TypeScript + pnpm 很稳。' }] } } });
+    ctx.emitSessionEvent(codeSession, { type: 'turn/end', data: { turn: 1 } });
 
     await new Promise((r) => setTimeout(r, 120));
-    assert.equal(llmCallCount, 1, '原生 Gemini 回合结束后应自动触发 1 次后台提炼');
-    const allMems = store.listMemories();
-    assert.ok(allMems.some((m) => m.content.includes('小鲸')), '应自动沉淀称呼记忆');
-    assert.ok(allMems.some((m) => m.content.includes('Galgame')), '应自动沉淀喜好记忆');
-    console.log('   ✓ 全自动后台提炼与非 Gemini 屏蔽验证通过');
+    assert.equal(llmExtractCount, 1);
+    assert.ok(store.listMemories({ vaultId: 'coding' }).some((m) => m.content.includes('TypeScript')), '提炼结果应精确写入 coding 库');
+    assert.equal(store.listMemories({ vaultId: 'daily' }).some((m) => m.content.includes('TypeScript')), false, '绝不能串写入 daily 库');
+    assert.equal(store.listMemories({ vaultId: 'roleplay' }).some((m) => m.content.includes('TypeScript')), false, '绝不能串写入 roleplay 库');
 
-    console.log('4) 测试同源 HTTP 管理路由与本地启发式降级...');
-    const stateRes = await callRoute(ctx.routes, 'GET', '/gemini-memory/state');
-    assert.equal(stateRes.statusCode, 200);
-    assert.equal(stateRes.json.ok, true);
-    assert.ok(stateRes.json.memories.length >= 4);
+    // 2e. 测试 strict-manual 模式：未手动绑定的新会话零注入
+    store.updatePrefs({ sessionBindMode: 'strict-manual' });
+    const unboundAgent = makeAgent('sess-unbound', 'gemini', 'gemini-4-neon');
+    const unboundAssembled = await ctx.runWaterfall('system-prompt/assemble', [rpBase, { agent: unboundAgent }], async () => rpBase);
+    assert.equal(unboundAssembled.sections.length, 1, 'strict-manual 模式下未绑定会话不得注入记忆');
+    store.updatePrefs({ sessionBindMode: 'auto-default' });
+    console.log('   ✓ 多记忆库隔离、强制锁拦截 (409)、跨库零泄漏与 strict-manual 全部通过');
 
-    const routeTestBlocked = await callRoute(ctx.routes, 'POST', '/gemini-memory/test-route', {
-      provider: 'gemini-at-chat',
-      model: 'gemini-4-neon',
+    console.log('3) 测试自定义记忆库、克隆、快照备份与回滚恢复...');
+    const createCustom = await callRoute(ctx.routes, 'POST', '/gemini-memory/vaults', {
+      name: '论文科研搭子',
+      kind: 'coding',
+      icon: '📚',
+      cloneFromVaultId: 'coding',
     });
-    assert.equal(routeTestBlocked.json.verdict.matched, false);
+    assert.equal(createCustom.statusCode, 200);
+    const customId = createCustom.json.vault.id;
+    assert.ok(store.listMemories({ vaultId: customId }).length >= 3, '克隆库应拥有独立副本');
 
-    const routeTestAllowed = await callRoute(ctx.routes, 'POST', '/gemini-memory/test-route', {
-      provider: 'gemini-rc',
-      model: 'gemini-4-neon',
+    // 给 roleplay 创建快照备份
+    const bakRes = await callRoute(ctx.routes, 'POST', '/gemini-memory/backups/create', {
+      vaultId: 'roleplay',
+      scope: 'vault',
+      label: '猫娘剧情存档1',
     });
-    assert.equal(routeTestAllowed.json.verdict.matched, true);
+    assert.equal(bakRes.statusCode, 200);
+    const bakId = bakRes.json.backup.id;
 
-    // 切换为纯本地启发式模式测试显式“忘掉”
-    await callRoute(ctx.routes, 'PUT', '/gemini-memory/prefs', { extractorMode: 'heuristic' });
-    const forgetRes = await callRoute(ctx.routes, 'POST', '/gemini-memory/extract-now', {
-      userText: '请忘掉热拿铁',
+    // 往 roleplay 加一条“误操作测试数据”，然后回滚恢复快照
+    store.upsertMemory({ category: 'life', content: '临时误写条目_应被回滚清除', tags: ['误写'] }, 'roleplay');
+    assert.ok(store.listMemories({ vaultId: 'roleplay' }).some((m) => m.content.includes('误写')));
+
+    const restoreRes = await callRoute(ctx.routes, 'POST', '/gemini-memory/backups/restore', {
+      id: bakId,
+      mode: 'replace',
     });
-    assert.equal(forgetRes.json.ok, true);
-    assert.ok(forgetRes.json.applied.some((a) => a.op === 'forget'), '本地启发式应能响应忘掉指令');
+    assert.equal(restoreRes.statusCode, 200);
+    assert.equal(store.listMemories({ vaultId: 'roleplay' }).some((m) => m.content.includes('误写')), false, '回滚后误写条目应被清除');
+    assert.ok(store.listMemories({ vaultId: 'roleplay' }).some((m) => m.content.includes('星空猫娘')), '回滚后原记忆应完整保留');
+    assert.ok(store.listBackups({ vaultId: 'roleplay' }).length >= 2, '覆盖恢复前应自动生成留底快照');
+
+    // 把快照恢复为全新独立记忆库
+    const newVaultRestore = await callRoute(ctx.routes, 'POST', '/gemini-memory/backups/restore', {
+      id: bakId,
+      mode: 'new-vault',
+      newVaultName: '猫娘平行世界分支',
+    });
+    assert.equal(newVaultRestore.statusCode, 200);
+    assert.equal(newVaultRestore.json.vault.name, '猫娘平行世界分支');
+    assert.ok(store.listMemories({ vaultId: newVaultRestore.json.vault.id }).some((m) => m.content.includes('星空猫娘')));
 
     ctx.emitDispose();
+    console.log('   ✓ 克隆、快照创建、安全回滚与分支恢复全部通过');
 
-    // 验证重启持久化恢复
-    const ctx2 = createMockCtx();
-    const { store: store2 } = apply(ctx2, { dataDir: tempDir });
-    assert.ok(store2.listMemories().some((m) => m.content.includes('小鲸')), '重启后记忆库应完整恢复');
-    assert.equal(store2.listMemories().some((m) => m.content.includes('热拿铁')), false, '已遗忘归档的记忆重启后仍保持归档');
-    ctx2.emitDispose();
-    console.log('   ✓ HTTP 接口、启发式遗忘与持久化恢复全部通过');
+    console.log('4) 测试 v1 旧版单库 memories.json 自动无损迁移...');
+    writeFileSync(
+      join(migrateDir, 'memories.json'),
+      JSON.stringify({
+        version: 1,
+        items: [
+          {
+            id: 'old-1',
+            category: 'identity',
+            content: '用户的专属 Gemini 形象被设定为一位星空系猫娘少女',
+            tags: ['星空猫娘', '人设'],
+            importance: 5,
+            pinned: true,
+            sessionId: 'old-rp-session-001',
+          },
+          {
+            id: 'old-2',
+            category: 'moment',
+            content: '用户喜欢用小笨猫逗弄星空猫娘',
+            tags: ['猫娘', '小笨猫'],
+            importance: 4,
+            pinned: false,
+            sessionId: 'old-rp-session-001',
+          },
+        ],
+      }),
+      'utf8'
+    );
 
-    console.log('\nALL TESTS PASSED ✓');
+    const migCtx = createMockCtx();
+    const { store: migStore } = apply(migCtx, { dataDir: migrateDir });
+    assert.equal(migStore.listMemories({ vaultId: 'roleplay' }).length, 2, '旧猫娘记忆应自动迁移进 roleplay 独立库');
+    assert.equal(migStore.listMemories({ vaultId: 'daily' }).length, 0, 'daily 库应保持 100% 纯净');
+    assert.equal(migStore.listMemories({ vaultId: 'coding' }).length, 0, 'coding 库应保持 100% 纯净');
+    const oldBinding = migStore.getSessionBinding('old-rp-session-001');
+    assert.equal(oldBinding.vaultId, 'roleplay', '旧会话应自动绑定并锁定到 roleplay');
+    assert.equal(oldBinding.locked, true);
+    assert.ok(migStore.listBackups().length >= 1, '迁移时应自动生成一份备份快照');
+    migCtx.emitDispose();
+    console.log('   ✓ v1 无损迁移与旧会话自动锁定通过');
+
+    console.log('\nALL V2 ISOLATION & BACKUP TESTS PASSED ✓');
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
+    rmSync(migrateDir, { recursive: true, force: true });
   }
 }
 

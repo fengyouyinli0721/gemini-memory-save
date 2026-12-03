@@ -1,8 +1,8 @@
 {
   "name": "dsh-gemini-memory",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
-  "description": "DSH 原生 Gemini 专属全自动陪伴记忆插件：仅对原生 Gemini 通道生效（严格排除 DeepSeek/Claude/GPT 与 chat 代理），自动检索注入陪伴记忆并在后台静默提炼更新。",
+  "description": "DSH 原生 Gemini 专属多记忆库强隔离插件：内置日常聊天/角色扮演/编程伙伴及自定义独立记忆库、单会话单库强制锁定防污染、快照备份恢复与小模型后台自动提炼。",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
