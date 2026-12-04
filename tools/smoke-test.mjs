@@ -217,6 +217,30 @@ async function runTests() {
     const rpBinding = store.getSessionBinding('sess-rp');
     assert.equal(rpBinding.locked, true, '首次原生 Gemini 交互后必须自动强制锁定');
 
+    // 2a-cache. 验证 Prefix Cache 冻结稳定性：即使中途新增一条 pinned 核心记忆，
+    // sess-rp 的第 0 条 system prompt 记忆段必须 100% 字节级不变，而新记忆通过末尾 recall 自然生效！
+    const frozenRpSystemText = rpAssembled.sections[1].text;
+    store.upsertMemory({
+      category: 'identity',
+      content: '中途新增的置顶设定：星空猫娘佩戴银色月亮发卡',
+      tags: ['月亮发卡', '饰品'],
+      importance: 5,
+      pinned: true,
+    }, 'roleplay');
+    const rpAssembledTurn2 = await ctx.runWaterfall('system-prompt/assemble', [rpBase, { agent: rpAgent }], async () => rpBase);
+    assert.equal(
+      rpAssembledTurn2.sections[1].text,
+      frozenRpSystemText,
+      '同一会话内新增 pinned 记忆不得改写 system prompt，以 100% 保住 Prefix Cache'
+    );
+    const rpDecTurn2 = await ctx.runWaterfall(
+      'agent/pre-step',
+      [{ agent: rpAgent, turn: 2, step: 1, signal: new AbortController().signal }],
+      async () => ({ kind: 'enter', messages: [{ id: 'u1b', role: 'user', content: [{ type: 'text', text: '你的月亮发卡真好看' }], source: { kind: 'user' } }] })
+    );
+    assert.equal(rpDecTurn2.messages.length, 2, '中途新增的置顶记忆应通过末尾 append-only recall 生效');
+    assert.match(rpDecTurn2.messages[1].content[0].text, /银色月亮发卡/);
+
     // 尝试把已锁定的 sess-rp 切到 coding -> 必须返回 HTTP 409 SESSION_LOCKED！
     const blockedSwitch = await callRoute(ctx.routes, 'POST', '/gemini-memory/sessions/bind', {
       sessionId: 'sess-rp',
