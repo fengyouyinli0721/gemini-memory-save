@@ -342,10 +342,57 @@ async function runTests() {
     assert.equal(newVaultRestore.json.vault.name, '猫娘平行世界分支');
     assert.ok(store.listMemories({ vaultId: newVaultRestore.json.vault.id }).some((m) => m.content.includes('星空猫娘')));
 
-    ctx.emitDispose();
     console.log('   ✓ 克隆、快照创建、安全回滚与分支恢复全部通过');
 
-    console.log('4) 测试 v1 旧版单库 memories.json 自动无损迁移...');
+    console.log('4) 测试艾宾浩斯遗忘曲线淘汰、间隔重复强化、置顶免疫与遗忘箱找回...');
+    const oldEmotion = store.upsertMemory({
+      category: 'emotion',
+      content: '很久以前某天下午有点犯困',
+      tags: ['犯困'],
+      importance: 2,
+      pinned: false,
+    }, 'daily').memory;
+    const reinforcedEmotion = store.upsertMemory({
+      category: 'emotion',
+      content: '经常被提起的温暖回忆（高召回复习）',
+      tags: ['温暖'],
+      importance: 4,
+      pinned: false,
+    }, 'daily').memory;
+
+    // 模拟 45 天后的时间点：
+    // - oldEmotion（importance=2, recallCount=0, stability≈9.8天）45 天后保持率 ≈ 1% < 15% -> 应被自动淘汰进遗忘箱
+    // - reinforcedEmotion（importance=4, recallCount=10, stability≈66天）45 天后保持率 ≈ 50% -> 应存活
+    // - daily 里的 pinned 核心记忆 -> 永久免疫自动遗忘
+    const dailyRawList = store._vaultMemories.get('daily');
+    const rawReinf = dailyRawList.find((x) => x.id === reinforcedEmotion.id);
+    rawReinf.recallCount = 10;
+
+    const futureNow = Date.now() + 45 * 86_400_000;
+    const sweepRes = store.runEbbinghausSweep({ vaultId: 'daily', now: futureNow });
+    assert.equal(sweepRes.ok, true);
+    assert.ok(sweepRes.forgotten.some((f) => f.id === oldEmotion.id), '久未提及且低重要度的情绪记忆应被艾宾浩斯淘汰');
+    assert.equal(sweepRes.forgotten.some((f) => f.id === reinforcedEmotion.id), false, '高频召回复习的记忆应因间隔重复效应存活');
+    assert.equal(sweepRes.forgotten.some((f) => f.content.includes('小鲸')), false, '置顶核心档案必须永久免疫自动遗忘');
+
+    // 验证已淘汰记忆进入遗忘回收站，并可通过 HTTP /memories/restore 一键找回
+    const trashRes = await callRoute(ctx.routes, 'GET', '/gemini-memory/memories?vaultId=daily&archivedOnly=1');
+    assert.equal(trashRes.statusCode, 200);
+    assert.ok(trashRes.json.items.some((m) => m.id === oldEmotion.id), '被淘汰记忆应出现在遗忘回收站');
+
+    const restoreMemRes = await callRoute(ctx.routes, 'POST', '/gemini-memory/memories/restore', {
+      id: oldEmotion.id,
+      vaultId: 'daily',
+    });
+    assert.equal(restoreMemRes.statusCode, 200);
+    assert.equal(restoreMemRes.json.memory.archived, false);
+    assert.equal(restoreMemRes.json.memory.recallCount, 1, '找回记忆应同时增加一次复习强化计数');
+    assert.ok(store.listMemories({ vaultId: 'daily' }).some((m) => m.id === oldEmotion.id), '找回后应重新回到活跃记忆列表');
+
+    ctx.emitDispose();
+    console.log('   ✓ 艾宾浩斯淘汰、间隔重复强化、置顶免疫与遗忘箱找回全部通过');
+
+    console.log('5) 测试 v1 旧版单库 memories.json 自动无损迁移...');
     writeFileSync(
       join(migrateDir, 'memories.json'),
       JSON.stringify({
