@@ -277,6 +277,13 @@ async function runTests() {
     );
     assert.equal(cleanDec.messages.length, 1, '纯净无记忆会话不得召回任何记忆');
 
+    // 2c-empty. 验证空记忆库（0 条记忆且无自定义 systemHint）：零系统提示注入，当成没有插件一样
+    const emptyVaultId = store.createVault({ name: '空白测试库', kind: 'daily' }).vault.id;
+    store.bindSession('sess-empty', emptyVaultId, { lock: true });
+    const emptyAgent = makeAgent('sess-empty', 'gemini', 'gemini-4-neon');
+    const emptyAssembled = await ctx.runWaterfall('system-prompt/assemble', [rpBase, { agent: emptyAgent }], async () => rpBase);
+    assert.equal(emptyAssembled.sections.length, 1, '空记忆库无任何记忆时不得注入系统提示段');
+
     // 2d. 即使中途修改全局 defaultVaultId 为 daily，已锁定的 sess-code 后台提炼依然只写入 coding，绝不污染 daily 或 roleplay！
     store.updatePrefs({ defaultVaultId: 'daily' });
     const codeSession = { id: 'sess-code', meta: {}, requestHeader: () => null };
