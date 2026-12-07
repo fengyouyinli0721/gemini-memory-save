@@ -277,6 +277,22 @@ async function runTests() {
     );
     assert.equal(cleanDec.messages.length, 1, '纯净无记忆会话不得召回任何记忆');
 
+    // 2c-upgrade. 验证允许从纯净无记忆 (__none__) 单向切换到具体记忆库，且切入后立即锁定防二次串库
+    const upgradeRes = await callRoute(ctx.routes, 'POST', '/gemini-memory/sessions/bind', {
+      sessionId: 'sess-clean',
+      vaultId: 'daily',
+      lock: true,
+    });
+    assert.equal(upgradeRes.statusCode, 200, '无记忆模式应允许单向切换到具体记忆库');
+    assert.equal(store.getSessionBinding('sess-clean').vaultId, 'daily');
+    assert.equal(store.getSessionBinding('sess-clean').locked, true);
+    const secondSwitch = await callRoute(ctx.routes, 'POST', '/gemini-memory/sessions/bind', {
+      sessionId: 'sess-clean',
+      vaultId: 'coding',
+    });
+    assert.equal(secondSwitch.statusCode, 409, '从无记忆切入具体记忆库后，再切换其他库必须被拦截');
+    assert.equal(secondSwitch.json.code, 'SESSION_LOCKED');
+
     // 2c-empty. 验证空记忆库（0 条记忆且无自定义 systemHint）：零系统提示注入，当成没有插件一样
     const emptyVaultId = store.createVault({ name: '空白测试库', kind: 'daily' }).vault.id;
     store.bindSession('sess-empty', emptyVaultId, { lock: true });
