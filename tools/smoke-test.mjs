@@ -191,10 +191,18 @@ async function runTests() {
     store.upsertMemory({ category: 'identity', content: '开发环境：Windows 11 + PowerShell 7 + Node 24', tags: ['Windows', 'Node'], importance: 5, pinned: true }, 'coding');
     store.upsertMemory({ category: 'preference', content: '代码风格：零第三方依赖、原子写盘、严格错误边界', tags: ['代码风格', '架构'], importance: 4, pinned: false }, 'coding');
 
-    // 预选：sess-rp -> roleplay，sess-code -> coding，sess-clean -> __none__
-    assert.equal((await callRoute(ctx.routes, 'POST', '/gemini-memory/sessions/bind', { sessionId: 'sess-rp', vaultId: 'roleplay' })).statusCode, 200);
-    assert.equal((await callRoute(ctx.routes, 'POST', '/gemini-memory/sessions/bind', { sessionId: 'sess-code', vaultId: 'coding' })).statusCode, 200);
-    assert.equal((await callRoute(ctx.routes, 'POST', '/gemini-memory/sessions/bind', { sessionId: 'sess-clean', vaultId: NONE_VAULT_ID, lock: true })).statusCode, 200);
+    // 选定具体记忆库（不传 lock）应立即锁定生效；选定无记忆模式则不锁死，随时可切入具体库
+    const rpBindRes = await callRoute(ctx.routes, 'POST', '/gemini-memory/sessions/bind', { sessionId: 'sess-rp', vaultId: 'roleplay' });
+    assert.equal(rpBindRes.statusCode, 200);
+    assert.equal(rpBindRes.json.binding.locked, true, '选定具体记忆库后应立即锁定生效');
+
+    const codeBindRes = await callRoute(ctx.routes, 'POST', '/gemini-memory/sessions/bind', { sessionId: 'sess-code', vaultId: 'coding' });
+    assert.equal(codeBindRes.statusCode, 200);
+    assert.equal(codeBindRes.json.binding.locked, true, '选定 coding 记忆库后应立即锁定生效');
+
+    const cleanBindRes = await callRoute(ctx.routes, 'POST', '/gemini-memory/sessions/bind', { sessionId: 'sess-clean', vaultId: NONE_VAULT_ID });
+    assert.equal(cleanBindRes.statusCode, 200);
+    assert.equal(cleanBindRes.json.binding.locked, false, '无记忆模式不应锁死，应允许随时切入其他记忆库');
 
     // 2a. 验证 sess-rp 只看到 roleplay 记忆，绝不混入 coding / daily
     const rpAgent = makeAgent('sess-rp', 'gemini', 'gemini-4-neon');
