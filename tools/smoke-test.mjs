@@ -248,6 +248,25 @@ async function runTests() {
     );
     assert.equal(rpDecTurn2.messages.length, 2, '中途新增的置顶记忆应通过末尾 append-only recall 生效');
     assert.match(rpDecTurn2.messages[1].content[0].text, /银色月亮发卡/);
+    assert.doesNotMatch(rpDecTurn2.messages[1].content[0].text, /冰露脉动摇篮曲/, '增量召回不得重复贴入第 1 轮已注入过的摇篮曲记忆');
+
+    // 2a-delta. 连续闲聊（无新命中记忆）必须 0 冗余注入，彻底保住 Prefix Cache 高命中率
+    const rpDecTurn3 = await ctx.runWaterfall(
+      'agent/pre-step',
+      [{ agent: rpAgent, turn: 3, step: 1, signal: new AbortController().signal }],
+      async () => ({ kind: 'enter', messages: [{ id: 'u1c', role: 'user', content: [{ type: 'text', text: '嗯嗯今天天气真不错' }], source: { kind: 'user' } }] })
+    );
+    assert.equal(rpDecTurn3.messages.length, 1, '已注入过的记忆不得在后续闲聊中重复追加，确保 0 冗余 Token');
+
+    // 2a-compaction. 触发 compaction/end 后，增量记忆记录重置，再次提到摇篮曲可重新召回
+    ctx.emitSessionEvent({ id: 'sess-rp', meta: {} }, { type: 'compaction/end', data: {} });
+    const rpDecTurn4 = await ctx.runWaterfall(
+      'agent/pre-step',
+      [{ agent: rpAgent, turn: 4, step: 1, signal: new AbortController().signal }],
+      async () => ({ kind: 'enter', messages: [{ id: 'u1d', role: 'user', content: [{ type: 'text', text: '再唱首摇篮曲吧' }], source: { kind: 'user' } }] })
+    );
+    assert.equal(rpDecTurn4.messages.length, 2, '上下文压缩后应自动允许重新召回相关记忆');
+    assert.match(rpDecTurn4.messages[1].content[0].text, /冰露脉动摇篮曲/);
 
     // 尝试把已锁定的 sess-rp 切到 coding -> 必须返回 HTTP 409 SESSION_LOCKED！
     const blockedSwitch = await callRoute(ctx.routes, 'POST', '/gemini-memory/sessions/bind', {
