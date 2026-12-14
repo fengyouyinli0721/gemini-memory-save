@@ -1,8 +1,8 @@
 {
   "name": "dsh-gemini-memory",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
-  "description": "DSH 原生 Gemini 专属多记忆库强隔离插件：内置日常聊天/角色扮演/编程伙伴及自定义独立记忆库、单会话单库强制锁定防污染、快照备份恢复与小模型后台自动提炼。",
+  "description": "DSH Gemini / GPT 多记忆库强隔离插件：内置日常聊天/角色扮演/编程伙伴/GPT 专属记忆库及自定义库，支持单会话单库锁定、跨模型隔离、快照恢复与后台提炼。",
   "type": "module",
   "main": "lib/index.js",
   "exports": {
@@ -22,7 +22,7 @@
     "README.md"
   ],
   "scripts": {
-    "test": "node tools/smoke-test.mjs",
+    "test": "node tools/smoke-test.mjs && node tools/gpt-test.mjs",
     "install:profile": "node tools/install-profile.mjs",
     "uninstall:profile": "node tools/install-profile.mjs --uninstall"
   },
@@ -32,6 +32,7 @@
     "dsh-plugin",
     "deepseek-harness",
     "gemini",
+    "gpt",
     "memory",
     "companion"
   ],

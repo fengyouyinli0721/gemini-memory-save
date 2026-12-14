@@ -2,7 +2,7 @@
  * dsh-gemini-memory v2.0 端到端防污染与多库隔离综合测试
  *
  * 覆盖：
- *   1. 原生 Gemini 路由隔离（排除 gemini-at-chat / DeepSeek / Claude / GPT / 子代理）
+ *   1. Gemini / GPT 路由隔离（排除 gemini-at-chat / DeepSeek / Claude / 子代理）
  *   2. 多独立记忆库（日常聊天 / 角色扮演 / 编程伙伴 / 自定义 / 纯净无记忆）物理与逻辑隔离
  *   3. 单会话单库强制锁定（防记忆污染）：
  *      - 角色扮演会话绝不混入编程记忆，编程会话绝不混入角色扮演记忆
@@ -128,9 +128,11 @@ async function runTests() {
   const migrateDir = mkdtempSync(join(tmpdir(), 'dsh-gemini-memory-mig-'));
 
   try {
-    console.log('1) 测试原生 Gemini 路由隔离过滤...');
+    console.log('1) 测试 Gemini / GPT 路由隔离过滤...');
     assert.equal(evaluateRoute({ provider: 'gemini', model: 'gemini-4-neon' }).matched, true);
     assert.equal(evaluateRoute({ provider: 'gemini-rc', model: 'gemini-3.5-flash-lite' }).matched, true);
+    assert.equal(evaluateRoute({ provider: 'openai', model: 'gpt-4o' }).matched, true);
+    assert.equal(evaluateRoute({ provider: 'openai', model: 'openai/gpt-4.1' }).matched, true);
     assert.equal(evaluateRoute({ provider: 'gemini-at-chat', model: 'gemini-4-neon' }).matched, false);
     assert.equal(evaluateRoute({ provider: 'deepseek-official', model: 'deepseek-flash' }).matched, false);
     assert.equal(evaluateRoute({ provider: 'ginka-claude', model: 'claude-4.5-sonnet' }).matched, false);
@@ -148,6 +150,7 @@ async function runTests() {
             llmExtractCount += 1;
             lastExtractSystemPrompt = opts.system || '';
             const isCoding = lastExtractSystemPrompt.includes('编程伙伴');
+            const isGpt = lastExtractSystemPrompt.includes('GPT 专属');
             yield {
               type: 'text-delta',
               index: 0,
@@ -163,15 +166,25 @@ async function runTests() {
                         emotionTone: 'neutral',
                         pinned: false,
                       }
-                    : {
-                        op: 'add',
-                        category: 'moment',
-                        content: '角色扮演中用户给星空猫娘起了专属暗号“哈基米喵喵嘎”',
-                        tags: ['猫娘', '暗号'],
-                        importance: 4,
-                        emotionTone: 'playful',
-                        pinned: false,
-                      },
+                    : isGpt
+                      ? {
+                          op: 'add',
+                          category: 'preference',
+                          content: '用户偏好将 GPT 学习计划拆分成每周可执行任务',
+                          tags: ['GPT', '学习计划'],
+                          importance: 4,
+                          emotionTone: 'neutral',
+                          pinned: false,
+                        }
+                      : {
+                          op: 'add',
+                          category: 'moment',
+                          content: '角色扮演中用户给星空猫娘起了专属暗号“哈基米喵喵嘎”',
+                          tags: ['猫娘', '暗号'],
+                          importance: 4,
+                          emotionTone: 'playful',
+                          pinned: false,
+                        },
                 ],
               }),
             };
@@ -190,6 +203,7 @@ async function runTests() {
     store.upsertMemory({ category: 'moment', content: '猫娘剧情：深夜唱冰露脉动摇篮曲', tags: ['摇篮曲', '猫娘'], importance: 4, pinned: false }, 'roleplay');
     store.upsertMemory({ category: 'identity', content: '开发环境：Windows 11 + PowerShell 7 + Node 24', tags: ['Windows', 'Node'], importance: 5, pinned: true }, 'coding');
     store.upsertMemory({ category: 'preference', content: '代码风格：零第三方依赖、原子写盘、严格错误边界', tags: ['代码风格', '架构'], importance: 4, pinned: false }, 'coding');
+    store.upsertMemory({ category: 'preference', content: 'GPT 专属测试档案：用户写作时喜欢先列提纲。', tags: ['GPT', '写作'], importance: 5, pinned: true }, 'gpt');
 
     // 选定具体记忆库（不传 lock）应立即锁定生效；选定无记忆模式则不锁死，随时可切入具体库
     const rpBindRes = await callRoute(ctx.routes, 'POST', '/gemini-memory/sessions/bind', { sessionId: 'sess-rp', vaultId: 'roleplay' });
@@ -340,6 +354,42 @@ async function runTests() {
     assert.ok(store.listMemories({ vaultId: 'coding' }).some((m) => m.content.includes('TypeScript')), '提炼结果应精确写入 coding 库');
     assert.equal(store.listMemories({ vaultId: 'daily' }).some((m) => m.content.includes('TypeScript')), false, '绝不能串写入 daily 库');
     assert.equal(store.listMemories({ vaultId: 'roleplay' }).some((m) => m.content.includes('TypeScript')), false, '绝不能串写入 roleplay 库');
+
+    // 2d-gpt. GPT 新会话自动绑定 GPT 库，注入/召回与后台提炼均不得接触 Gemini 库。
+    const gptAgent = makeAgent('sess-gpt', 'openai', 'gpt-4o');
+    const gptBase = { sections: [{ name: 'base', text: 'sys' }], contexts: [], tools: [], variables: { provider: 'openai', model: 'gpt-4o' } };
+    const gptAssembled = await ctx.runWaterfall('system-prompt/assemble', [gptBase, { agent: gptAgent }], async () => gptBase);
+    assert.equal(gptAssembled.sections.length, 2);
+    assert.match(gptAssembled.sections[1].text, /GPT 专属记忆/);
+    assert.match(gptAssembled.sections[1].text, /用户写作时喜欢先列提纲/);
+    assert.doesNotMatch(gptAssembled.sections[1].text, /小鲸|猫娘|PowerShell/);
+    const gptBinding = store.getSessionBinding('sess-gpt');
+    assert.equal(gptBinding.vaultId, 'gpt');
+    assert.equal(gptBinding.locked, false, 'system prompt 组装应预绑定，真实对话回合再锁定');
+    const gptDec = await ctx.runWaterfall(
+      'agent/pre-step',
+      [{ agent: gptAgent, turn: 1, step: 1, signal: new AbortController().signal }],
+      async () => ({ kind: 'enter', messages: [{ id: 'gpt-u1', role: 'user', content: [{ type: 'text', text: '请帮我安排一份学习计划' }], source: { kind: 'user' } }] })
+    );
+    assert.ok([1, 2].includes(gptDec.messages.length), 'GPT 会话应进入处理且不能重复注入已有核心记忆');
+    if (gptDec.messages.length === 2) {
+      assert.match(gptDec.messages[1].content[0].text, /gpt-companion-memory/);
+      assert.doesNotMatch(gptDec.messages[1].content[0].text, /gemini-companion-memory|冰露脉动/);
+    }
+    assert.equal(store.getSessionBinding('sess-gpt').locked, true);
+
+    const gptSession = { id: 'sess-gpt', meta: {}, requestHeader: () => null };
+    ctx.emitSessionEvent(gptSession, { type: 'turn/start', data: { turn: 1 } });
+    ctx.emitSessionEvent(gptSession, { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '我希望 GPT 学习计划拆分成每周可以完成的任务' }] } });
+    ctx.emitSessionEvent(gptSession, { type: 'assistant/message', data: { message: { source: { kind: 'model', provider: 'openai', model: 'gpt-4o' }, content: [{ type: 'text', text: '我会按周拆分计划。' }] } } });
+    ctx.emitSessionEvent(gptSession, { type: 'turn/end', data: { turn: 1 } });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(llmExtractCount, 2);
+    assert.match(lastExtractSystemPrompt, /GPT 专属记忆整理师/);
+    assert.ok(store.listMemories({ vaultId: 'gpt' }).some((m) => m.content.includes('GPT 学习计划')), 'GPT 提炼结果应落入 gpt 库');
+    assert.equal(store.listMemories({ vaultId: 'daily' }).some((m) => m.content.includes('GPT 学习计划')), false);
+    assert.equal(store.listMemories({ vaultId: 'coding' }).some((m) => m.content.includes('GPT 学习计划')), false);
+    console.log('   ✓ GPT 会话自动绑定、系统提示、召回、提炼均隔离通过');
 
     // 2e. 测试 strict-manual 模式：未手动绑定的新会话零注入
     store.updatePrefs({ sessionBindMode: 'strict-manual' });

@@ -1,17 +1,18 @@
 # ============================================================================
-# dsh-gemini-memory v2.0 —— 原生 Gemini 专属多记忆库强隔离插件（bundle patch）
+# dsh-gemini-memory v2.1 —— Gemini / GPT 隔离记忆库插件（bundle patch）
 # ============================================================================
 #
 # 【功能概述】
-#   1. 严格模型/Provider 过滤：仅对原生 Gemini 通道生效，自动排除 gemini-at-chat
-#      纯聊天代理以及 DeepSeek/Claude/GPT/Grok 等其他模型。
+#   1. 模型路由过滤：支持原生 Gemini 与 GPT 模型，自动排除 gemini-at-chat
+#      纯聊天代理以及 DeepSeek/Claude/Grok 等其他模型。
 #   2. 多套完全独立记忆库（Vault）：
 #      - 日常聊天 (daily)
 #      - 角色扮演 (roleplay)
 #      - 编程伙伴 (coding)
+#      - GPT 专属记忆 (gpt，GPT 新会话自动使用)
 #      - 支持无限新建/克隆自定义记忆库，以及「纯净无记忆 (__none__)」模式。
 #   3. 强制单会话单库锁（防记忆污染）：
-#      - 每个会话至多绑定一个记忆库，首轮原生 Gemini 对话后自动硬锁定；
+#      - 每个会话至多绑定一个记忆库；GPT 自动绑定 gpt 库，Gemini 使用默认库；首轮匹配模型对话后自动硬锁定；
 #      - 锁定后后端强制拒绝中途切换记忆库，杜绝不同场景记忆串味；
 #      - 支持「自动锁定默认库」或「严格手动选定」两种新会话策略。
 #   4. 快照备份与恢复 + Web GUI 面板（Alt+M）：
@@ -35,6 +36,7 @@
         includeProviders: []
         modelPatterns:
           - gemini
+          - gpt
         maxPinnedInSystem: 8
         maxRecallItems: 6
         maxRecallChars: 900
